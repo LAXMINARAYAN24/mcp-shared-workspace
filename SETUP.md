@@ -88,9 +88,9 @@ Use a fresh copy. The second prompt replaces the current project state. Skip tha
 
    > Use My Workspace to save project name Demo, status Started, completed work ["Created hello.txt"], and next step "Add a greeting". Leave notes empty.
 
-4. Open **ClaudeWorkspace → data**. Confirm **state.json** exists. In Claude click **New chat** and enable the same connector if needed. Send this without pasting the previous chat.
+4. Open **ClaudeWorkspace → data**. Confirm **state.json**, **checkpoint.json** and **journal.jsonl** exist. In Claude click **New chat** and enable the same connector if needed. Send this without pasting the previous chat.
 
-   > Use My Workspace to read the project state and hello.txt. Return only the file text and the saved next step.
+   > Use My Workspace to call get_checkpoint and read hello.txt. Return only the file text and the saved next step.
 
 5. Expect **My first MCP file** and **Add a greeting**. If both match and the tool calls succeeded, the handoff worked.
 
@@ -103,6 +103,23 @@ Use a fresh copy. The second prompt replaces the current project state. Skip tha
    > Continue MyProject using My Workspace. Read the saved next step, search only relevant files and read short sections. Use hash-checked patches for changes. Save a brief handoff after each completed change. If the connector fails, stop and tell me in one line.
 
 4. Work with one writer at a time. A server copy has one shared state. Any account connected to its URL gets the same workspace. Only saved work transfers. For a separate workspace, use a fresh download with its own secret and state. The supplied launcher uses one fixed port, so run one copy at a time.
+
+### Optional low-token mode
+
+1. If the server is running, click its PowerShell window and press **Ctrl + C**. Wait for the prompt.
+2. In that same window, paste both lines and press **Enter**.
+
+```powershell
+$env:MCP_LOW_TOKEN = '1'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start_tailscale_mcp.ps1
+```
+
+3. Reuse the same connector URL. The server now returns shorter file pages, searches and state summaries. Repeat the setting for each new PowerShell window. To disable it, stop the server, run `$env:MCP_LOW_TOKEN = '0'` and launch again.
+4. For a short handoff, ask Claude to save progress with `checkpoint_work`, then request `get_continuation_prompt` with budget `tiny`. Paste the result into another chat connected to the same server.
+
+### Recover a deleted file
+
+The connector can move a single file into local history. Ask for its `backup_path`. In Explorer open **ClaudeWorkspace → shared_files → .history**, then follow the returned subfolders. Copy the backup to its original folder and rename it to the original filename, removing the timestamp and `.bak`. If a newer file exists, save the restored copy under a different name first.
 
 ## 9. Stop and restart
 
@@ -127,6 +144,6 @@ Use a fresh copy. The second prompt replaces the current project state. Skip tha
 
 ## Source and reference
 
-- [Python server and all eight tools](server.py) · [Dependency](requirements.txt) · [Remote launcher](start_tailscale_mcp.ps1) · [Starter workflow](shared_files/WORKFLOW.md)
+- [Python server and all 12 tools](server.py) · [Dependency](requirements.txt) · [Remote launcher](start_tailscale_mcp.ps1) · [Starter workflow](shared_files/WORKFLOW.md)
 - [Claude connectors](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities) · [Claude tool access](https://support.claude.com/en/articles/13730515-manage-claude-s-tool-access)
 - [Windows installation](https://tailscale.com/docs/install/windows) · [Tailscale Funnel and consent](https://tailscale.com/docs/features/tailscale-funnel)

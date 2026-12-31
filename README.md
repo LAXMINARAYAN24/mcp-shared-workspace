@@ -8,7 +8,7 @@ A Python server that gives MCP clients access to a shared folder and a saved pro
 
 Download the code, generate your own connector URL, connect Claude and confirm a file was saved. No Git, Visual Studio or API key required.
 
-[Server source](server.py) · [Windows launcher](start_tailscale_mcp.ps1) · [Tool reference](#eight-mcp-tools) · [MIT license](LICENSE)
+[Server source](server.py) · [Windows launcher](start_tailscale_mcp.ps1) · [Tool reference](#12-mcp-tools) · [MIT license](LICENSE)
 
 ## How a handoff works
 
@@ -18,7 +18,9 @@ flowchart LR
     B["Session B · resume"] --> M
     M <-->|"Status and next step"| S[("data/state.json")]
     M <-->|"Search, read, patch"| F["shared_files/"]
-    F -->|"Before replacement"| H[".history/"]
+    M -->|"Record progress"| C[("data/checkpoint.json")]
+    M -->|"Append activity"| J[("data/journal.jsonl")]
+    F -->|"Replace or delete"| H[".history/"]
 ```
 
 Only saved files and the latest handoff carry over. If a session stops mid-response, a new session can resume from the last successful save. Unsaved edits and chat history stay with the original client.
@@ -46,19 +48,48 @@ Configure your MCP client to launch the virtual environment's Python with the ab
 
 Running `.\start_local.ps1` directly starts a stdio process that waits for protocol messages. It does not open a web page.
 
-## Eight MCP tools
+## 12 MCP tools
 
 | Task | Tools | Behavior |
 |---|---|---|
 | Resume | `get_project_state`, `update_project_state` | Read or replace the JSON handoff with status, completed work, next step and notes. |
 | Locate | `list_project_files`, `search_project_file` | Find paths and return matching lines with context. |
-| Inspect | `read_project_section`, `read_project_file` | Read a section of up to 200 lines and 20,000 characters, or a complete small file. |
+| Inspect | `read_project_section`, `read_project_file` | Read a section or a UTF-8 file. Follow `next_offset` when a file response is truncated. |
 | Edit | `patch_project_file`, `write_project_file` | Check the SHA-256 and expected match count for patches. Create a file or explicitly request a full overwrite. |
+| Checkpoint | `get_checkpoint`, `checkpoint_work` | Resume the active task or save its status, summary, recent paths and next steps. |
+| Hand off | `get_continuation_prompt` | Generate a prompt for the next session from the saved checkpoint. |
+| Delete | `delete_project_file` | Move one text file to `.history/` if its current SHA-256 matches. |
+
+## Resume an interrupted task
+
+1. Ask your agent to call `checkpoint_work` with a short `task`, a `done_summary` and one remaining action per line in `next_step`. Use `in_progress`, `blocked` or `done` for `status`.
+2. Each successful MCP create, overwrite, patch or deletion updates the timestamp, last action and recent paths in `data/checkpoint.json`. The agent supplies the meaning of the work. Ask it to refresh the summary and remaining steps after each milestone. A full `update_project_state` also refreshes the checkpoint from the project handoff.
+3. In a fresh chat, ask for `get_checkpoint`. To move just a few steps to another session, ask for `get_continuation_prompt` with `budget` set to `tiny`, `small`, `medium` or `large` for up to 2, 5, 10 or 25 steps. Generating a prompt leaves progress unchanged.
+
+The local activity journal at `data/journal.jsonl` appends one entry per successful edit or progress save. It records UTC time, operation and applicable paths or status. It excludes file bodies and prompt text. Checkpoints and journals stay out of Git. Direct edits made outside MCP do not trigger them.
+
+## Low-token mode
+
+Set `MCP_LOW_TOKEN=1` in the server environment before launch. See the [PowerShell steps](SETUP.md#optional-low-token-mode). For stdio, put `"env": {"MCP_LOW_TOKEN": "1"}` alongside `command` and `args` in the client configuration.
+
+| Response | Default | Low-token mode |
+|---|---|---|
+| File | Entire file up to 500,000 bytes | 2,000 characters per request |
+| Section | Up to 200 lines or 20,000 characters | Up to 30 lines or 1,200 characters |
+| Search | Up to 50 matches | Up to 4 matches with one context line per side |
+| File list | 500 paths per page | 50 paths per page |
+| State | Full handoff | Short fields and 5 recent completed items |
+
+Use `offset` for the next file or directory page. For a truncated state, call `get_project_state(full=true)` before replacing the handoff. File hashes always cover the entire file. These limits change response size only. Actual token use depends on the client.
+
+## Customize the tools with an agent
+
+Any coding agent you grant source access to can adapt your copy under the [MIT license](LICENSE). For example, ask it to tune search limits for large logs, adjust the handoff format or add a project-specific tool in [server.py](server.py). Customize agent behavior in [shared_files/WORKFLOW.md](shared_files/WORKFLOW.md). Review the diff and restart the server after code changes. A connector on its own only exposes the workspace tools, so keep the server source outside `shared_files/`.
 
 ## Design tradeoffs
 
 - **Context size.** Search and section reads let the client request less text. Actual token usage depends on the client and task.
 - **Conflicting edits.** A stale patch is rejected if the file changed before the hash check. Full overwrites and state updates lack that guard. Use one writer at a time.
-- **Storage.** Project tools handle UTF-8 files up to 500,000 bytes. Replacements save a local backup, then swap in a temporary file. Backups share the same disk.
+- **Storage.** Project tools handle UTF-8 files up to 500,000 bytes. Replacements back up the old version and deletions move the file into local history. Anyone with the connector URL can request these operations. Restore a file locally using the returned `backup_path`.
 - **Privacy.** Keep only intended files in `shared_files/`. Git exclusions control publication, not what connected clients can read. Text requested by a remote client leaves your machine.
 - **Availability.** Remote access depends on the host and tunnel being online. Client subscription and usage limits still apply.

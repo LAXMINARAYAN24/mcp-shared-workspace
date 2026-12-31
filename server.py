@@ -5,7 +5,9 @@ import hashlib
 import os
 import tempfile
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -14,27 +16,30 @@ from mcp.server.fastmcp import FastMCP
 PROJECT_DIR = Path(__file__).resolve().parent
 STATE_DIR = PROJECT_DIR / "data"
 STATE_FILE = STATE_DIR / "state.json"
+CHECKPOINT_FILE = STATE_DIR / "checkpoint.json"
+JOURNAL_FILE = STATE_DIR / "journal.jsonl"
+_WRITE_LOCK = RLock()
 LEGACY_STATE_FILE = PROJECT_DIR / "state.json"
 STATE_HISTORY_DIR = STATE_DIR / "history"
 SHARED_FILES_DIR = PROJECT_DIR / "shared_files"
 MAX_TEXT_FILE_BYTES = 500_000
-MAX_SECTION_LINES = 200
-MAX_SECTION_CHARS = 20_000
-MAX_SEARCH_MATCHES = 50
+LOW_TOKEN = os.getenv("MCP_LOW_TOKEN", "").strip().lower() in {"1", "true", "yes", "on"}
+MAX_SECTION_LINES = 30 if LOW_TOKEN else 200
+MAX_SECTION_CHARS = 1200 if LOW_TOKEN else 20_000
+MAX_SEARCH_MATCHES = 4 if LOW_TOKEN else 50
+MAX_READ_CHARS = 2000 if LOW_TOKEN else MAX_TEXT_FILE_BYTES
+MAX_PROJECT_FILES = 50 if LOW_TOKEN else 500
 IGNORED_DIRS = {".git", ".history", "__pycache__", ".venv", "node_modules"}
 
 mcp = FastMCP(
     "MCP Shared Workspace",
     instructions=(
-        "For every project continuation or coding request, call get_project_state and "
-        "list_project_files first, then read WORKFLOW.md. Shared state is stored locally in data/state.json. Use search_project_file and "
-        "read_project_section to inspect only relevant code. For a small targeted edit, "
-        "use patch_project_file with the exact file_sha256 returned by a read/search call; "
-        "it requires the expected match count and saves a backup. Use write_project_file "
-        "for new files or intentional full rewrites. Do not ask for files already in the "
-        "shared folder. Work on one account at a time. After meaningful changes, call "
-        "update_project_state with a concise handoff. Do not print the full project or "
-        "claim unrun tests."
+        "Resume with get_checkpoint, falling back to get_project_state. Read WORKFLOW.md "
+        "once per chat. List files only for discovery. Prefer search and section reads. "
+        "Use the full-file SHA-256 for patches and user-requested single-file deletions. "
+        "Never overwrite from a truncated read. Save progress with checkpoint_work, "
+        "one next step per line. Use get_continuation_prompt for a handoff. "
+        "Keep one writer at a time. Report only verified results."
     ),
 )
 
@@ -98,13 +103,143 @@ def write_state(state: dict[str, Any]) -> None:
     _archive_legacy_state()
     _write_state_file(STATE_FILE, state)
 
-@mcp.tool()
-def get_project_state() -> dict[str, Any]:
-    """Get the current shared project state."""
-    return read_state()
+
+def _serialized(fn):
+    """Keep each mutation and its progress records together within this server."""
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with _WRITE_LOCK:
+            return fn(*args, **kwargs)
+    return locked
+
+
+def _checkpoint() -> dict[str, Any]:
+    return _read_state_file(CHECKPOINT_FILE) if CHECKPOINT_FILE.exists() else {}
+
+
+def _record(action: str, *, path: str = "", backup: str | None = None,
+            progress: dict[str, str] | None = None, files: list[str] | None = None) -> dict[str, Any]:
+    """Record committed changes. Report sidecar failures without retrying a saved edit."""
+    now = datetime.now(timezone.utc).isoformat()
+    event = {"ts": now, "op": action}
+    if path:
+        event["path"] = path
+    if backup:
+        event["backup_path"] = backup
+    if progress:
+        event["status"] = progress["status"]
+    warnings = []
+    try:
+        cp = _checkpoint()
+        if progress:
+            # A project-wide handoff can have a different title from the active task.
+            # Keep recent paths across these saves so the next chat can find the edits.
+            if action == "checkpoint" and cp.get("status") == "done" and cp.get("task") != progress["task"]:
+                cp = {}
+            cp.update(progress)
+        elif cp.get("status") == "done":
+            # New work after a finished task must not inherit a completed handoff.
+            cp = {}
+        cp.setdefault("status", "in_progress")
+        recent = cp.get("files_touched", []) + (files or []) + ([path] if path else [])
+        cp["files_touched"] = list(dict.fromkeys(reversed(recent)))[:40][::-1]
+        cp.update(updated_at=now, last_action=action)
+        _write_state_file(CHECKPOINT_FILE, cp)
+    except (OSError, ValueError, TypeError):
+        if action == "checkpoint":
+            raise
+        warnings.append("Change saved, but checkpoint failed. Check data/checkpoint.json.")
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with JOURNAL_FILE.open("a", encoding="utf-8") as log:
+            log.write(json.dumps(event, ensure_ascii=True) + "\n")
+    except OSError:
+        warnings.append("Activity journal unavailable. Check data/journal.jsonl.")
+    return {"warnings": warnings} if warnings else {}
 
 
 @mcp.tool()
+def get_checkpoint() -> dict[str, Any]:
+    """Read the latest saved task, status, next steps and recently changed paths."""
+    cp = _checkpoint()
+    if not cp:
+        return {"available": False, "hint": "Use get_project_state or start with checkpoint_work."}
+    if LOW_TOKEN:
+        cp["files_touched"] = cp["files_touched"][-5:]
+    return {"available": True, **cp}
+
+
+@mcp.tool()
+@_serialized
+def checkpoint_work(task: str, next_step: str, done_summary: str = "",
+                    status: str = "in_progress", files: list[str] | None = None) -> dict[str, Any]:
+    """Save a task and remaining steps (one per line). Status: in_progress, blocked or done."""
+    if status not in {"in_progress", "blocked", "done"} or not task.strip():
+        raise ValueError("Supply a task and status in_progress, blocked or done")
+    if status != "done" and not next_step.strip():
+        raise ValueError("Provide the next action or describe how to unblock the task")
+    if len(task) > 600 or len(done_summary) > 1200 or len(next_step) > 4000:
+        raise ValueError("Keep task <=600, done_summary <=1200 and next_step <=4000 characters")
+    paths = [resolve_project_file(p).relative_to(SHARED_FILES_DIR.resolve()).as_posix()
+             for p in (files or [])]
+    progress = dict(task=task.strip(), next_step=next_step.strip(),
+                    done_summary=done_summary.strip(), status=status)
+    result = _record("checkpoint", progress=progress, files=paths)
+    return {"saved": True, "status": status, **result}
+
+
+@mcp.tool()
+def get_continuation_prompt(budget: str = "small") -> dict[str, Any]:
+    """Generate a paste-ready handoff for tiny/small/medium/large batches of saved steps."""
+    sizes = {"tiny": 2, "small": 5, "medium": 10, "large": 25}
+    if budget not in sizes:
+        raise ValueError("Choose tiny, small, medium or large")
+    cp = _checkpoint()
+    if not cp:
+        return {"available": False, "done": False, "hint": "Save a checkpoint first."}
+    status = cp["status"]
+    steps = [s.strip() for s in cp.get("next_step", "").splitlines() if s.strip()]
+    selected = [] if status == "done" else steps[:sizes[budget]]
+    lines = ["Read get_checkpoint and verify the latest saved changes.",
+             "Task: " + cp.get("task", "Check get_project_state for the current task."),
+             "Status: " + status]
+    if cp.get("done_summary"):
+        lines.append("Completed: " + cp["done_summary"])
+    if cp["files_touched"]:
+        lines.append("Recent paths: " + ", ".join(cp["files_touched"][-5:]))
+    if status == "done":
+        lines.append("Task complete. No action pending.")
+    elif not selected:
+        lines.append("No next step recorded. Check project state before proceeding.")
+    else:
+        lines.append("Resolve the blocker first." if status == "blocked" else "Work on these steps only:")
+        lines.extend(selected)
+        lines.append("Save checkpoint_work with all unfinished steps, including later steps.")
+    return {"available": True, "done": status == "done", "slice_steps": len(selected),
+            "steps_remaining_after": 0 if status == "done" else len(steps) - len(selected),
+            "prompt": "\n".join(lines)}
+
+
+def _state_view(state: dict[str, Any]) -> dict[str, Any]:
+    if not LOW_TOKEN:
+        return state
+    result = {k: v[:600] for k, v in state.items() if isinstance(v, str)}
+    items = state.get("completed_work")
+    result["completed_work"] = [str(s)[:220] for s in items[-5:]] if isinstance(items, list) else []
+    if result != state:
+        result["truncated"] = True
+    return result
+
+
+@mcp.tool()
+def get_project_state(full: bool = False) -> dict[str, Any]:
+    """Read project state. Request full=true before replacing a truncated state."""
+    state = read_state()
+    return state if full else _state_view(state)
+
+
+@mcp.tool()
+@_serialized
 def update_project_state(
     project_name: str,
     current_status: str,
@@ -121,13 +256,17 @@ def update_project_state(
         "notes": notes,
     }
     write_state(state)
-    return {"saved": True, "state": state}
+    next_action = next_step if len(next_step) <= 4000 else "Read get_project_state(full=true) for the full next step."
+    progress = dict(task=project_name[:600], done_summary=current_status[:1200],
+                    next_step=next_action, status="in_progress" if next_step.strip() else "done")
+    result = _record("state_update", progress=progress)
+    return {"saved": True, "state": _state_view(state), **result}
 
 
 def resolve_project_file(relative_path: str) -> Path:
     """Resolve a file path without allowing it to escape the shared folder."""
     candidate = Path(relative_path)
-    if not relative_path.strip() or candidate.is_absolute() or candidate.drive:
+    if not candidate.parts or candidate.anchor or not relative_path.strip() or ":" in relative_path:
         raise ValueError("Use a non-empty path relative to the shared_files folder")
     if any(part in ("..", "") for part in candidate.parts):
         raise ValueError("Parent-directory paths are not allowed")
@@ -136,6 +275,8 @@ def resolve_project_file(relative_path: str) -> Path:
     target = (root / candidate).resolve()
     if target != root and root not in target.parents:
         raise ValueError("That path is outside the shared files folder")
+    if target == root or any(part.casefold() in IGNORED_DIRS for part in target.relative_to(root).parts):
+        raise ValueError("That path is reserved for internal or dependency files")
     return target
 
 
@@ -143,6 +284,8 @@ def _read_text_bytes(target: Path) -> tuple[bytes, str]:
     """Read a bounded UTF-8 file and return its bytes and SHA-256 digest."""
     if not target.is_file():
         raise FileNotFoundError(f"No file exists at {target}")
+    if target.stat().st_size > MAX_TEXT_FILE_BYTES:
+        raise ValueError("This file is over 500 KB; split it into smaller text files first")
     raw = target.read_bytes()
     if len(raw) > MAX_TEXT_FILE_BYTES:
         raise ValueError("This file is over 500 KB; split it into smaller text files first")
@@ -157,6 +300,17 @@ def _normalized_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _backup_destination(target: Path) -> Path:
+    root = SHARED_FILES_DIR.resolve()
+    relative = target.relative_to(root)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    folder = root / ".history" / relative.parent
+    if folder.resolve() != folder:
+        raise ValueError("Cannot back up through a linked folder")
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{relative.name}.{timestamp}.bak"
+
+
 def _save_text_with_backup(target: Path, content: str) -> str | None:
     """Atomically save text and preserve the previous file under .history."""
     SHARED_FILES_DIR.mkdir(parents=True, exist_ok=True)
@@ -164,12 +318,10 @@ def _save_text_with_backup(target: Path, content: str) -> str | None:
     if target.exists():
         if not target.is_file():
             raise ValueError("The target path exists and is not a file")
-        relative = target.relative_to(SHARED_FILES_DIR.resolve())
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        backup = SHARED_FILES_DIR / ".history" / relative.parent / f"{relative.name}.{timestamp}.bak"
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        backup.write_bytes(target.read_bytes())
-        backup_path = backup.relative_to(SHARED_FILES_DIR).as_posix()
+        backup = _backup_destination(target)
+        with backup.open("xb") as handle:
+            handle.write(target.read_bytes())
+        backup_path = backup.relative_to(SHARED_FILES_DIR.resolve()).as_posix()
 
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", dir=target.parent, delete=False) as temp_file:
@@ -180,60 +332,67 @@ def _save_text_with_backup(target: Path, content: str) -> str | None:
 
 
 @mcp.tool()
-def list_project_files() -> list[dict[str, Any]]:
-    """List source and text files in the shared files folder."""
+def list_project_files(offset: int = 0) -> list[dict[str, Any]]:
+    """List workspace paths. Pass the number already returned as the next offset."""
+    if offset < 0:
+        raise ValueError("offset must be nonnegative")
     SHARED_FILES_DIR.mkdir(parents=True, exist_ok=True)
     files: list[dict[str, Any]] = []
     for path in sorted(SHARED_FILES_DIR.rglob("*")):
-        if not path.is_file() or any(part in IGNORED_DIRS for part in path.relative_to(SHARED_FILES_DIR).parts):
+        if not path.is_file() or any(part.casefold() in IGNORED_DIRS for part in path.relative_to(SHARED_FILES_DIR).parts):
+            continue
+        if offset:
+            offset -= 1
             continue
         files.append({
             "path": path.relative_to(SHARED_FILES_DIR).as_posix(),
             "size_bytes": path.stat().st_size,
         })
-        if len(files) >= 500:
+        if len(files) >= MAX_PROJECT_FILES:
             break
     return files
 
 
 @mcp.tool()
-def read_project_file(path: str) -> dict[str, Any]:
-    """Read one UTF-8 text file from shared_files; use this for relevant files only."""
+def read_project_file(path: str, offset: int = 0) -> dict[str, Any]:
+    """Read UTF-8 text from a character offset. Follow next_offset for a truncated read."""
+    if offset < 0:
+        raise ValueError("offset must be nonnegative")
     target = resolve_project_file(path)
-    if any(part in IGNORED_DIRS for part in target.relative_to(SHARED_FILES_DIR.resolve()).parts):
-        raise ValueError("That folder is reserved for internal or dependency files")
     raw, file_sha256 = _read_text_bytes(target)
+    text = raw.decode("utf-8")
+    end = offset + MAX_READ_CHARS
     return {
         "path": target.relative_to(SHARED_FILES_DIR.resolve()).as_posix(),
-        "content": raw.decode("utf-8"),
+        "content": text[offset:end],
+        "content_truncated": end < len(text),
+        "next_offset": end if end < len(text) else None,
         "file_sha256": file_sha256,
         "size_bytes": len(raw),
     }
 
 
 @mcp.tool()
-def read_project_section(path: str, start_line: int, line_count: int = 80) -> dict[str, Any]:
+def read_project_section(path: str, start_line: int, line_count: int = 30 if LOW_TOKEN else 80) -> dict[str, Any]:
     """Read a bounded range of lines from a UTF-8 project file without returning the whole file."""
     target = resolve_project_file(path)
-    if any(part in IGNORED_DIRS for part in target.relative_to(SHARED_FILES_DIR.resolve()).parts):
-        raise ValueError("That folder is reserved for internal or dependency files")
     if start_line < 1:
         raise ValueError("start_line must be 1 or greater")
-    if line_count < 1 or line_count > MAX_SECTION_LINES:
-        raise ValueError(f"line_count must be between 1 and {MAX_SECTION_LINES}")
+    if line_count < 1 or line_count > 200:
+        raise ValueError("line_count must be between 1 and 200")
 
     raw, file_sha256 = _read_text_bytes(target)
     lines = _normalized_newlines(raw.decode("utf-8")).splitlines()
     start = start_line - 1
-    selected = lines[start:start + line_count]
+    selected = lines[start:start + min(line_count, MAX_SECTION_LINES)]
     content = "\n".join(selected)
-    truncated = len(content) > MAX_SECTION_CHARS
-    if truncated:
+    truncated = len(content) > MAX_SECTION_CHARS or len(selected) < min(line_count, len(lines) - start)
+    if len(content) > MAX_SECTION_CHARS:
         content = content[:MAX_SECTION_CHARS]
     return {
         "path": target.relative_to(SHARED_FILES_DIR.resolve()).as_posix(),
         "start_line": start_line,
-        "end_line": start + len(selected),
+        "end_line": start + content.count("\n") + int(bool(selected)),
         "total_lines": len(lines),
         "content": content,
         "content_truncated": truncated,
@@ -251,16 +410,17 @@ def search_project_file(
 ) -> dict[str, Any]:
     """Search one UTF-8 project file and return matching lines with small surrounding context."""
     target = resolve_project_file(path)
-    if any(part in IGNORED_DIRS for part in target.relative_to(SHARED_FILES_DIR.resolve()).parts):
-        raise ValueError("That folder is reserved for internal or dependency files")
     if not query:
         raise ValueError("query must not be empty")
     if len(query) > 500:
         raise ValueError("query must be 500 characters or fewer")
     if context_lines < 0 or context_lines > 10:
         raise ValueError("context_lines must be between 0 and 10")
-    if max_matches < 1 or max_matches > MAX_SEARCH_MATCHES:
-        raise ValueError(f"max_matches must be between 1 and {MAX_SEARCH_MATCHES}")
+    if max_matches < 1 or max_matches > 50:
+        raise ValueError("max_matches must be between 1 and 50")
+    max_matches = min(max_matches, MAX_SEARCH_MATCHES)
+    if LOW_TOKEN:
+        context_lines = min(context_lines, 1)
 
     raw, file_sha256 = _read_text_bytes(target)
     lines = _normalized_newlines(raw.decode("utf-8")).splitlines()
@@ -270,10 +430,16 @@ def search_project_file(
     for i in found[:max_matches]:
         lo = max(0, i - context_lines)
         hi = min(len(lines), i + context_lines + 1)
+        snippet = "\n".join(f"{j + 1}: {lines[j]}" for j in range(lo, hi))
+        if LOW_TOKEN and len(snippet) > 500:
+            line = lines[i] if case_sensitive else lines[i].casefold()
+            pos = max(0, line.find(needle) - 80)
+            snippet = f"{i + 1}: ...{lines[i][pos:pos + 500]}..."
+            lo = i
         matches.append({
             "line": i + 1,
             "snippet_start_line": lo + 1,
-            "snippet": "\n".join(f"{j + 1}: {lines[j]}" for j in range(lo, hi)),
+            "snippet": snippet,
         })
     return {
         "path": target.relative_to(SHARED_FILES_DIR.resolve()).as_posix(),
@@ -286,6 +452,7 @@ def search_project_file(
 
 
 @mcp.tool()
+@_serialized
 def patch_project_file(
     path: str,
     find_text: str,
@@ -295,8 +462,6 @@ def patch_project_file(
 ) -> dict[str, Any]:
     """Replace exact text only if the file hash and expected match count still match; back up before saving."""
     target = resolve_project_file(path)
-    if any(part in IGNORED_DIRS for part in target.relative_to(SHARED_FILES_DIR.resolve()).parts):
-        raise ValueError("That folder is reserved for internal or dependency files")
     if not find_text:
         raise ValueError("find_text must not be empty")
     if not expected_sha256 or len(expected_sha256) != 64:
@@ -323,9 +488,11 @@ def patch_project_file(
         raise ValueError("This tool writes text files up to 500 KB")
     backup_path = _save_text_with_backup(target, saved_content)
     saved_raw = target.read_bytes()
+    relative = target.relative_to(SHARED_FILES_DIR.resolve()).as_posix()
     return {
         "saved": True,
-        "path": target.relative_to(SHARED_FILES_DIR.resolve()).as_posix(),
+        "path": relative,
+        **_record("patch", path=relative, backup=backup_path),
         "replacements": matches,
         "backup_path": backup_path,
         "size_bytes": len(saved_raw),
@@ -334,24 +501,48 @@ def patch_project_file(
 
 
 @mcp.tool()
+@_serialized
 def write_project_file(path: str, content: str, overwrite: bool = False) -> dict[str, Any]:
     """Create or update a UTF-8 text file in shared_files, preserving a backup when replacing a file."""
     target = resolve_project_file(path)
-    if any(part in IGNORED_DIRS for part in target.relative_to(SHARED_FILES_DIR.resolve()).parts):
-        raise ValueError("That folder is reserved for internal or dependency files")
     if len(content.encode("utf-8")) > MAX_TEXT_FILE_BYTES:
         raise ValueError("This tool writes text files up to 500 KB")
     SHARED_FILES_DIR.mkdir(parents=True, exist_ok=True)
     if target.exists() and not overwrite:
         raise FileExistsError("That file already exists. Set overwrite=true only after reading it and preparing the intended complete replacement.")
     backup_path = _save_text_with_backup(target, content)
+    relative = target.relative_to(SHARED_FILES_DIR.resolve()).as_posix()
     return {
         "saved": True,
-        "path": target.relative_to(SHARED_FILES_DIR.resolve()).as_posix(),
+        "path": relative,
+        **_record("overwrite" if backup_path else "create", path=relative, backup=backup_path),
         "backup_path": backup_path,
         "size_bytes": target.stat().st_size,
         "file_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
     }
+
+
+@mcp.tool()
+@_serialized
+def delete_project_file(path: str, expected_sha256: str) -> dict[str, Any]:
+    """Move one user-requested UTF-8 file into .history only if its full SHA-256 matches."""
+    target = resolve_project_file(path)
+    root = SHARED_FILES_DIR.resolve()
+    if root / path != target:
+        raise ValueError("Delete the original file by its direct path, not through a link")
+    raw, digest = _read_text_bytes(target)
+    if b"\x00" in raw or target.suffix.lower() in {".exe", ".dll", ".zip", ".pdf", ".png", ".jpg"}:
+        raise ValueError("Only text files can be deleted")
+    if digest != expected_sha256:
+        raise ValueError("File changed or hash is incorrect. Read it again before deleting.")
+    backup = _backup_destination(target)
+    if backup.exists() or backup.is_symlink():
+        raise FileExistsError("Backup name already exists")
+    target.rename(backup)
+    relative = target.relative_to(root).as_posix()
+    backup_path = backup.relative_to(root).as_posix()
+    return {"deleted": True, "path": relative, "backup_path": backup_path,
+            **_record("delete", path=relative, backup=backup_path)}
 
 
 if __name__ == "__main__":

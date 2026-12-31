@@ -4,7 +4,11 @@
 
 A Python server that gives MCP clients access to a shared folder and a saved project handoff. Each session can look up the relevant lines, make a targeted edit, and leave the next session a concrete task. The server runs on your computer and makes no model API calls.
 
-[Try the demo](#two-session-demo) · [Windows setup](#windows-setup) · [Tool reference](#eight-mcp-tools) · [MIT license](LICENSE)
+**[Start here · Set up your own server for Claude on Windows](SETUP.md)**
+
+Download the code, generate your own connector URL, connect Claude and confirm a file was saved. No Git, Visual Studio or API key required.
+
+[Server source](server.py) · [Windows launcher](start_tailscale_mcp.ps1) · [Tool reference](#eight-mcp-tools) · [MIT license](LICENSE)
 
 ## How a handoff works
 
@@ -19,30 +23,11 @@ flowchart LR
 
 Only saved files and the latest handoff carry over. If a session stops mid-response, a new session can resume from the last successful save. Unsaved edits and chat history stay with the original client.
 
-## Two-session demo
+## Setup options
 
-Use a fresh workspace for this example. Updating the handoff replaces its previous contents.
+For **Claude in a browser**, follow the [complete Windows walkthrough](SETUP.md). The launcher uses Tailscale Funnel to reach this PC over HTTPS.
 
-**Session A** — Ask a connected client to save a small task.
-
-> Create greeting.py with a function greet(name) that returns "Hello, " + name. Save a handoff for the Greeting project. The next task is to return "Hello, guest" when the name is empty.
-
-**Session B** — Start a fresh chat connected to the same server.
-
-> Read the handoff and find greet in greeting.py. Patch just the return statement using the current file hash. Save a short handoff with the change and one check still to run.
-
-Look in `shared_files/greeting.py` for the change, `shared_files/.history/` for the earlier version and `data/state.json` for the next step. The example shows the intended workflow. The client decides which tools to invoke.
-
-## Windows setup
-
-Install Git and Python 3.10+ with the Windows Python launcher. In PowerShell run
-
-```powershell
-git clone https://github.com/LAXMINARAYAN24/mcp-shared-workspace.git
-Set-Location mcp-shared-workspace
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
+For **a local stdio client**, follow steps 1–3 of the walkthrough, then use this configuration instead of starting Funnel.
 
 ### Local client over stdio
 
@@ -60,15 +45,6 @@ Configure your MCP client to launch the virtual environment's Python with the ab
 ```
 
 Running `.\start_local.ps1` directly starts a stdio process that waits for protocol messages. It does not open a web page.
-
-### Optional remote client over Streamable HTTP
-
-1. Install Tailscale, sign in and enable Funnel for this device. Open an administrator PowerShell in the clone directory.
-2. Run `.\start_tailscale_mcp.ps1`. It starts the backend on loopback port 8000 and runs Funnel in the foreground.
-3. Combine the HTTPS hostname printed by Funnel with the private `/mcp/<secret>` path printed by the launcher. Enter the full URL in your remote MCP client.
-4. Keep the window open. Press **Ctrl+C** to stop the session. Reuse the same URL while the hostname and saved secret remain unchanged.
-
-**Treat the complete URL like a password.** Funnel makes the endpoint public. Anyone with the URL can read and change shared content. There is no per-user authorization. Keep the URL out of screenshots, issues and commits. To rotate it, stop the launcher, move the old `.mcp-secret` outside the repository, restart and update connected clients.
 
 ## Eight MCP tools
 

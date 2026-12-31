@@ -4,13 +4,7 @@ $pythonPath = Join-Path $projectPath '.venv\Scripts\python.exe'
 $serverPath = Join-Path $projectPath 'server.py'
 $secretFile = Join-Path $projectPath '.mcp-secret'
 $server = $null
-$startedService = $false
 $port = 8000
-
-$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Open PowerShell as Administrator, then run this script again.'
-}
 
 $tailscaleCommand = Get-Command tailscale -ErrorAction SilentlyContinue
 $tailscalePath = if ($tailscaleCommand) { $tailscaleCommand.Source } else { $null }
@@ -40,17 +34,15 @@ if ($secret.Length -lt 32) { throw 'The .mcp-secret file is invalid. Remove it a
 $occupied = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
 if ($occupied) { throw "Port $port is already in use. Stop the other server before retrying." }
 
-$service = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+$statusLines = & $tailscalePath status --json
+if ($LASTEXITCODE -ne 0) { throw 'Open Tailscale and connect this PC first.' }
+$status = ConvertFrom-Json -InputObject ($statusLines -join [Environment]::NewLine)
+$dnsName = ([string]$status.Self.DNSName).TrimEnd('.')
+if ($status.BackendState -ne 'Running' -or -not $dnsName) {
+    throw 'Connect Tailscale and enable MagicDNS, then run the launcher again.'
+}
+
 try {
-    if ($service -and $service.Status -ne 'Running') {
-        Start-Service -Name 'Tailscale'
-        $startedService = $true
-        (Get-Service -Name 'Tailscale').WaitForStatus('Running', [TimeSpan]::FromSeconds(20))
-    }
-
-    & $tailscalePath status
-    if ($LASTEXITCODE -ne 0) { throw 'Tailscale is not ready. Open the Tailscale app, sign in, then retry.' }
-
     $env:MCP_TRANSPORT = 'streamable-http'
     $env:MCP_SHARED_PATH_SECRET = $secret
     $env:MCP_PORT = [string]$port
@@ -58,11 +50,8 @@ try {
     Write-Host ''
     Write-Host 'Starting MCP and Tailscale Funnel for this session.' -ForegroundColor Cyan
     Write-Host 'Keep this window open. Press Ctrl+C here to stop.'
-    Write-Host "Private MCP path: /mcp/$secret" -ForegroundColor Yellow
-    Write-Host 'Combine that path with the HTTPS hostname shown by Tailscale.'
-    Write-Host ''
 
-    $server = Start-Process -FilePath $pythonPath -ArgumentList @($serverPath) -WorkingDirectory $projectPath -PassThru -NoNewWindow
+    $server = Start-Process -FilePath $pythonPath -ArgumentList ('"' + $serverPath + '"') -WorkingDirectory $projectPath -PassThru -NoNewWindow
     $ready = $false
     for ($i = 0; $i -lt 30; $i++) {
         if ($server.HasExited) { throw 'The MCP server stopped during startup.' }
@@ -71,11 +60,13 @@ try {
     }
     if (-not $ready) { throw "The MCP server did not start listening on port $port." }
 
-    & $tailscalePath funnel $port
+    Write-Host 'Private Claude connector URL (copy only after Funnel reports it is available):' -ForegroundColor Yellow
+    Write-Host "https://$dnsName/mcp/$secret"
+    & $tailscalePath funnel --https=443 $port
+    if ($LASTEXITCODE -ne 0) { throw 'Funnel did not start. Check the Tailscale message above.' }
 }
 finally {
     if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
-    if ($startedService) { Stop-Service -Name 'Tailscale' -Force -ErrorAction SilentlyContinue }
     Remove-Item Env:MCP_TRANSPORT -ErrorAction SilentlyContinue
     Remove-Item Env:MCP_SHARED_PATH_SECRET -ErrorAction SilentlyContinue
     Remove-Item Env:MCP_PORT -ErrorAction SilentlyContinue

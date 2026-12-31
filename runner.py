@@ -11,6 +11,7 @@ import re
 import secrets
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import zipfile
@@ -171,6 +172,10 @@ class Runner:
             try:
                 _stage(self.root, Path(tmp.name), files)
                 env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+                if os.name == "nt":
+                    # Python 3.11 uses this for platform.machine(). Stdio clients may omit it.
+                    # Derive it from the interpreter, and expose it only to the host worker.
+                    env["PROCESSOR_ARCHITECTURE"] = sysconfig.get_platform().split("-")[-1].upper()
                 process = subprocess.Popen(
                     [sys.executable, "-I", "-B", str(WORKER), kind, name],
                     env=env, cwd=tmp.name, shell=False, stdin=subprocess.PIPE,

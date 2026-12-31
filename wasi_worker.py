@@ -3,9 +3,6 @@ import os
 import sys
 import threading
 
-import wasmtime
-
-
 CHECK = """
 from pathlib import Path
 files = sorted(Path('/project').rglob('*.py'))
@@ -31,6 +28,8 @@ def watch_parent() -> None:
 
 
 def main() -> int:
+    import wasmtime
+
     threading.Thread(target=watch_parent, daemon=True).start()
     settings = wasmtime.Config()
     settings.consume_fuel = True

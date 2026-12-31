@@ -104,6 +104,10 @@ Use a fresh copy. The second prompt replaces the current project state. Skip tha
 
 4. Work with one writer at a time. A server copy has one shared state. Any account connected to its URL gets the same workspace. Only saved work transfers. For a separate workspace, use a fresh download with its own secret and state. The supplied launcher uses one fixed port, so run one copy at a time.
 
+### Optional execution tools
+
+All 18 tools are registered. The six runner tools require a separate host opt-in and a locally approved snapshot. Follow the [isolated Python runner walkthrough](RUNNER.md) to run a sample command, tests, a build and an offline console app. Skip this step to keep execution disabled.
+
 ### Optional low-token mode
 
 1. If the server is running, click its PowerShell window and press **Ctrl + C**. Wait for the prompt.
@@ -144,6 +148,6 @@ The connector can move a single file into local history. Ask for its `backup_pat
 
 ## Source and reference
 
-- [Python server and all 12 tools](server.py) · [Dependency](requirements.txt) · [Remote launcher](start_tailscale_mcp.ps1) · [Starter workflow](shared_files/WORKFLOW.md)
+- [Python server and all 18 tools](server.py) · [Dependencies](requirements.txt) · [Optional runner](RUNNER.md) · [Remote launcher](start_tailscale_mcp.ps1) · [Starter workflow](shared_files/WORKFLOW.md)
 - [Claude connectors](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities) · [Claude tool access](https://support.claude.com/en/articles/13730515-manage-claude-s-tool-access)
 - [Windows installation](https://tailscale.com/docs/install/windows) · [Tailscale Funnel and consent](https://tailscale.com/docs/features/tailscale-funnel)

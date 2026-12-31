@@ -8,7 +8,7 @@ A Python server that gives MCP clients access to a shared folder and a saved pro
 
 Download the code, generate your own connector URL, connect Claude and confirm a file was saved. No Git, Visual Studio or API key required.
 
-[Server source](server.py) · [Windows launcher](start_tailscale_mcp.ps1) · [Tool reference](#12-mcp-tools) · [Contribute](#contributing) · [MIT license](LICENSE)
+[Server source](server.py) · [Windows launcher](start_tailscale_mcp.ps1) · [18 tools](#18-mcp-tools) · [Isolated runner](RUNNER.md) · [Contribute](#contributing) · [MIT license](LICENSE)
 
 ## How a handoff works
 
@@ -48,7 +48,9 @@ Configure your MCP client to launch the virtual environment's Python with the ab
 
 Running `.\start_local.ps1` directly starts a stdio process that waits for protocol messages. It does not open a web page.
 
-## 12 MCP tools
+## 18 MCP tools
+
+The original 12 workspace tools work without a runner. Six more tools support offline Python execution with [Wasmtime](https://docs.wasmtime.dev/security.html). Execution is **off by default**. The host installs the runtime and approves an exact source snapshot outside MCP. No command is passed to the host shell.
 
 | Task | Tools | Behavior |
 |---|---|---|
@@ -59,6 +61,13 @@ Running `.\start_local.ps1` directly starts a stdio process that waits for proto
 | Checkpoint | `get_checkpoint`, `checkpoint_work` | Resume the active task or save its status, summary, recent paths and next steps. |
 | Hand off | `get_continuation_prompt` | Generate a prompt for the next session from the saved checkpoint. |
 | Delete | `delete_project_file` | Move one text file to `.history/` if its current SHA-256 matches. |
+| Command | `run_command` | Run a named, approved Python command, a syntax check or the guest version. |
+| Test | `run_tests` | Discover and execute standard-library unit tests in the isolated guest. |
+| Build | `build_project` | Compile-check the snapshot and package a local Python zip application. |
+| App | `start_app`, `stop_app` | Launch a time-limited console app and stop only that server's app by job ID. |
+| Logs | `get_logs` | Read bounded recent output, status and exit code by job ID. |
+
+The runner supports Python console projects using the bundled WASI standard library. The guest has read-only access to staged sources and the guest library. It has no host shell, network, desktop or writable project mount. Anyone with the connector secret can request approved jobs while enabled. Use a trusted group and keep secrets out of source and logs. [Try all six tools with the included counter example](RUNNER.md).
 
 ## Resume an interrupted task
 

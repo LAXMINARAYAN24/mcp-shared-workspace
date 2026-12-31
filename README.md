@@ -1,77 +1,88 @@
 # MCP Shared Workspace
 
-A small, self-hosted Model Context Protocol (MCP) server for sharing project progress and UTF-8 text files between your own AI accounts.
+**Pick up a coding task in a fresh AI session without pasting the previous conversation.**
 
-The server stores everything on your computer. It does not call an AI API and does not require an API key. Your AI provider may still apply its normal account, subscription, connector, or usage limits.
+A Python server that gives MCP clients access to a shared folder and a saved project handoff. Each session can look up the relevant lines, make a targeted edit, and leave the next session a concrete task. The server runs on your computer and makes no model API calls.
 
-## What it provides
+[Try the demo](#two-session-demo) · [Windows setup](#windows-setup) · [Tool reference](#eight-mcp-tools) · [MIT license](LICENSE)
 
-- Read and update a shared project status.
-- List, search, and read files in a local shared_files folder.
-- Read a bounded section of a file to reduce unnecessary context.
-- Make guarded text patches using a file hash and expected match count.
-- Write a new text file or replace an existing one with a local backup.
+## How a handoff works
 
-Files written by the server are UTF-8 text files up to 500 KB. It does not edit binary assets.
+```mermaid
+flowchart LR
+    A["Session A · save progress"] --> M["Python · FastMCP"]
+    B["Session B · resume"] --> M
+    M <-->|"Status and next step"| S[("data/state.json")]
+    M <-->|"Search, read, patch"| F["shared_files/"]
+    F -->|"Before replacement"| H[".history/"]
+```
 
-## Quick setup on Windows
+Only saved files and the latest handoff carry over. If a session stops mid-response, a new session can resume from the last successful save. Unsaved edits and chat history stay with the original client.
 
-1. Install Python 3.10 or newer, Tailscale, and Git.
-2. Download this repository from GitHub or clone it.
-3. Open PowerShell in the downloaded folder and run:
+## Two-session demo
 
-       Set-ExecutionPolicy -Scope Process Bypass
-       .\start_local.ps1
+Use a fresh workspace for this example. Updating the handoff replaces its previous contents.
 
-   The first run creates a local Python environment and installs the MCP dependency.
+**Session A** — Ask a connected client to save a small task.
 
-4. Put project files in shared_files. The server keeps status in data/state.json. The starter instructions at shared_files/WORKFLOW.md are versioned; your other project files are excluded from Git.
-5. For local MCP clients, configure the client to launch the Python executable in .venv/Scripts/python.exe with server.py as its argument.
+> Create greeting.py with a function greet(name) that returns "Hello, " + name. Save a handoff for the Greeting project. The next task is to return "Hello, guest" when the name is empty.
 
-## Connect Claude accounts through Tailscale Funnel
+**Session B** — Start a fresh chat connected to the same server.
 
-Use this when the MCP server should be reachable by Claude's website from multiple accounts. The computer owner signs into their own Tailscale account; each Claude account connects to the owner's server URL.
+> Read the handoff and find greet in greeting.py. Patch just the return statement using the current file hash. Save a short handoff with the change and one check still to run.
 
-1. Sign in to Tailscale on this computer and enable Funnel for this device when Tailscale asks.
-2. Run PowerShell as Administrator in this repository folder.
-3. Start the server and Funnel for this session:
+Look in `shared_files/greeting.py` for the change, `shared_files/.history/` for the earlier version and `data/state.json` for the next step. The example shows the intended workflow. The client decides which tools to invoke.
 
-       Set-ExecutionPolicy -Scope Process Bypass
-       .\start_tailscale_mcp.ps1
+## Windows setup
 
-4. Copy the HTTPS hostname and the private MCP path printed in the PowerShell window. The complete URL is the hostname followed by that path.
-5. In each supported Claude account, add the same complete URL under Settings -> Connectors -> Add custom connector. Enable the connector in each chat where you want to use it.
+Install Git and Python 3.10+ with the Windows Python launcher. In PowerShell run
 
-The hostname is tied to the owner's Tailscale device and tailnet. Keep this PowerShell window and computer on while using the connector. Press Ctrl+C to stop it. The next time you start it, the hostname and generated private path stay the same unless you change the device/tailnet or delete .mcp-secret.
+```powershell
+git clone https://github.com/LAXMINARAYAN24/mcp-shared-workspace.git
+Set-Location mcp-shared-workspace
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
 
-## Important access warning
+### Local client over stdio
 
-The random path is the server's access secret. Anyone who gets the complete connector URL can read and change the shared status and files. Share it only with people you trust to have full read and write access. Do not publish it, paste it in issues, or commit it.
+Configure your MCP client to launch the virtual environment's Python with the absolute path to `server.py`. Replace the example paths with your clone location.
 
-Never put passwords, API keys, personal account information, or private project files in the public Git repository. This repository contains only the reusable server and setup instructions. The data folder, your private files in shared_files, virtual environment, and .mcp-secret are ignored by Git; only the generic starter workflow in shared_files is tracked.
+```json
+{
+  "mcpServers": {
+    "workspace": {
+      "command": "C:/projects/mcp-shared-workspace/.venv/Scripts/python.exe",
+      "args": ["C:/projects/mcp-shared-workspace/server.py"]
+    }
+  }
+}
+```
 
-This setup has no hosted server cost, but it depends on your computer, internet connection, Tailscale availability, and the current limits/terms of the AI and tunnel providers. It does not transfer chat history or bypass provider usage limits; it shares only the data saved through this MCP server.
+Running `.\start_local.ps1` directly starts a stdio process that waits for protocol messages. It does not open a web page.
 
-## Publish your own public copy
+### Optional remote client over Streamable HTTP
 
-1. On GitHub, create a new repository named mcp-shared-workspace and choose Public. Leave the options to add a README, .gitignore, or license unchecked because this folder already has them.
-2. Open PowerShell in this folder and run these commands. Replace YOUR_USERNAME with your GitHub username:
+1. Install Tailscale, sign in and enable Funnel for this device. Open an administrator PowerShell in the clone directory.
+2. Run `.\start_tailscale_mcp.ps1`. It starts the backend on loopback port 8000 and runs Funnel in the foreground.
+3. Combine the HTTPS hostname printed by Funnel with the private `/mcp/<secret>` path printed by the launcher. Enter the full URL in your remote MCP client.
+4. Keep the window open. Press **Ctrl+C** to stop the session. Reuse the same URL while the hostname and saved secret remain unchanged.
 
-       git init
-       git add .
-       git status --short
-       git commit -m "Initial public template"
-       git branch -M main
-       git remote add origin https://github.com/YOUR_USERNAME/mcp-shared-workspace.git
-       git push -u origin main
+**Treat the complete URL like a password.** Funnel makes the endpoint public. Anyone with the URL can read and change shared content. There is no per-user authorization. Keep the URL out of screenshots, issues and commits. To rotate it, stop the launcher, move the old `.mcp-secret` outside the repository, restart and update connected clients.
 
-Review the git status output before committing. It should contain only the reusable server, scripts, docs, license, and generic starter workflow. Do not use git add -f for ignored files.
-## Repository layout
+## Eight MCP tools
 
-- server.py: MCP tools and local JSON/text persistence.
-- start_local.ps1: starts the local stdio server.
-- start_tailscale_mcp.ps1: starts the HTTP server and Tailscale Funnel on demand.
-- data/: local project state; excluded from Git.
-- shared_files/WORKFLOW.md: generic starter instructions available through MCP. Other files placed in shared_files/ are excluded from Git.
-- WORKFLOW.md: maintainer note explaining the MCP-visible workflow location.
-- .mcp-secret: generated URL path secret; excluded from Git.
+| Task | Tools | Behavior |
+|---|---|---|
+| Resume | `get_project_state`, `update_project_state` | Read or replace the JSON handoff with status, completed work, next step and notes. |
+| Locate | `list_project_files`, `search_project_file` | Find paths and return matching lines with context. |
+| Inspect | `read_project_section`, `read_project_file` | Read a section of up to 200 lines and 20,000 characters, or a complete small file. |
+| Edit | `patch_project_file`, `write_project_file` | Check the SHA-256 and expected match count for patches. Create a file or explicitly request a full overwrite. |
+
+## Design tradeoffs
+
+- **Context size.** Search and section reads let the client request less text. Actual token usage depends on the client and task.
+- **Conflicting edits.** A stale patch is rejected if the file changed before the hash check. Full overwrites and state updates lack that guard. Use one writer at a time.
+- **Storage.** Project tools handle UTF-8 files up to 500,000 bytes. Replacements save a local backup, then swap in a temporary file. Backups share the same disk.
+- **Privacy.** Keep only intended files in `shared_files/`. Git exclusions control publication, not what connected clients can read. Text requested by a remote client leaves your machine.
+- **Availability.** Remote access depends on the host and tunnel being online. Client subscription and usage limits still apply.

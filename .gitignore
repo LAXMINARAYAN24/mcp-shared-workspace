@@ -17,3 +17,9 @@ __pycache__/
 .env
 .env.*
 !.env.example
+/Major_Project_MCP/README.md
+
+# Local deployments and machine-specific notes
+/Major_Project_MCP/
+/README.local.md
+/.github/upgrades/

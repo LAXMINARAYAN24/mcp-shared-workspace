@@ -8,7 +8,7 @@ A Python server that gives MCP clients access to a shared folder and a saved pro
 
 Download the code, generate your own connector URL, connect Claude and confirm a file was saved. No Git, Visual Studio or API key required.
 
-[Server source](server.py) · [Windows launcher](start_tailscale_mcp.ps1) · [Tool reference](#12-mcp-tools) · [MIT license](LICENSE)
+[Server source](server.py) · [Windows launcher](start_tailscale_mcp.ps1) · [Tool reference](#12-mcp-tools) · [Contribute](#contributing) · [MIT license](LICENSE)
 
 ## How a handoff works
 
@@ -93,3 +93,12 @@ Any coding agent you grant source access to can adapt your copy under the [MIT l
 - **Storage.** Project tools handle UTF-8 files up to 500,000 bytes. Replacements back up the old version and deletions move the file into local history. Anyone with the connector URL can request these operations. Restore a file locally using the returned `backup_path`.
 - **Privacy.** Keep only intended files in `shared_files/`. Git exclusions control publication, not what connected clients can read. Text requested by a remote client leaves your machine.
 - **Availability.** Remote access depends on the host and tunnel being online. Client subscription and usage limits still apply.
+
+## Contributing
+
+**Open source contributions are welcome.** If you’ve found a way to use fewer tokens, speed up file searches, improve checkpoint recovery or simplify setup, please share it. Bug reports, documentation fixes and first-time contributions are welcome too.
+
+- **Have an idea?** [Open an issue](https://github.com/LAXMINARAYAN24/mcp-shared-workspace/issues/new) describing the task, what happens today and what you’d improve. A small example is enough.
+- **Have a working change?** [Fork the repository](https://github.com/LAXMINARAYAN24/mcp-shared-workspace/fork), make the change on a branch and [open a pull request](https://github.com/LAXMINARAYAN24/mcp-shared-workspace/compare) against `main`. Include how you checked it and any tradeoffs.
+
+For optimizations, a before-and-after comparison on the same sample helps reviewers reproduce the result. For example, report how many characters a search returned and whether it still found the relevant lines. Keep private connector URLs, credentials and personal workspace files out of examples and screenshots.
